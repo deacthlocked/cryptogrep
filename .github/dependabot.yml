@@ -210,3 +210,6 @@ if __name__ == "__main__":
 EOF
 chmod +x "${HOME}/electron_tx_sim.py"
 python3 "${HOME}/electron_tx_sim.py" --steps 10 --accel-v 1500 --csv --append
+nl -ba archivo.yml | sed -n '15,30p'
+grep -n $'\t' archivo.yml || true
+

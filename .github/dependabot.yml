@@ -19,3 +19,194 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
+cat << 'EOF' > "${HOME}/electron_tx_sim.py"
+#!/usr/bin/env python3
+"""Simulación benigna de accionador (deflexión) y transmisor de haz de electrones."""
+
+import argparse
+import csv
+import math
+import os
+import time
+from pathlib import Path
+
+E_CHARGE = 1.602176634e-19  # C
+M_ELECTRON = 9.1093837015e-31  # kg
+
+FIELDNAMES = [
+    "step",
+    "t_s",
+    "accel_v",
+    "v_electron_m_s",
+    "coil_current_a",
+    "b_field_t",
+    "theta_deg",
+    "tx_power_mw",
+]
+
+
+def beam_velocity(accel_voltage_v: float) -> float:
+    return math.sqrt(2.0 * E_CHARGE * max(accel_voltage_v, 0.0) / M_ELECTRON)
+
+
+def deflection_angle_rad(b_field_t: float, length_m: float, velocity_m_s: float) -> float:
+    if velocity_m_s <= 0.0:
+        return 0.0
+    return (E_CHARGE * b_field_t * length_m) / (M_ELECTRON * velocity_m_s)
+
+
+def default_csv_path() -> Path:
+    base_dir = os.environ.get("RF_LOG_DIR")
+    if base_dir:
+        return Path(base_dir) / "electron_tx_sim.csv"
+    return Path.home() / ".local" / "state" / "rf_link_mcp" / "electron_tx_sim.csv"
+
+
+def run_sim(
+    steps: int = 10,
+    accel_v: float = 1200.0,
+    dt: float = 0.25,
+    csv_path: Path | None = None,
+    append: bool = False,
+) -> list[dict[str, float]]:
+    if steps < 1:
+        raise ValueError("--steps debe ser mayor o igual a 1")
+    if accel_v < 0.0:
+        raise ValueError("--accel-v no puede ser negativo")
+
+    v_e = beam_velocity(accel_v)
+    coil_length = 0.05
+    rows: list[dict[str, float]] = []
+
+    for i in range(steps):
+        t = i * dt
+        coil_current_a = 0.8 * math.sin(2.0 * math.pi * 0.5 * t)
+        b_field_t = 1.2e-3 * coil_current_a
+        theta_deg = math.degrees(deflection_angle_rad(b_field_t, coil_length, v_e))
+
+        coupling = math.cos(math.radians(theta_deg)) ** 2
+        tx_power_mw = 100.0 * coupling
+
+        row = {
+            "step": float(i),
+            "t_s": round(t, 6),
+            "accel_v": accel_v,
+            "v_electron_m_s": v_e,
+            "coil_current_a": coil_current_a,
+            "b_field_t": b_field_t,
+            "theta_deg": theta_deg,
+            "tx_power_mw": tx_power_mw,
+        }
+        rows.append(row)
+
+        print(
+            f"t={t:4.2f}s | I_coil={coil_current_a:+6.3f}A | "
+            f"theta={theta_deg:+6.2f}deg | P_tx={tx_power_mw:6.2f}mW"
+        )
+        if i + 1 < steps and dt > 0.0:
+            time.sleep(dt)
+
+    powers = [r["tx_power_mw"] for r in rows]
+    p_min = min(powers)
+    p_max = max(powers)
+    p_avg = sum(powers) / len(powers)
+    print(
+        f"Resumen tx_power_mw: min={p_min:.6f} mW | "
+        f"max={p_max:.6f} mW | promedio={p_avg:.6f} mW"
+    )
+
+    if csv_path is not None:
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        mode = "a" if append else "w"
+        write_header = True
+        if append and csv_path.exists():
+            try:
+                write_header = csv_path.stat().st_size == 0
+            except OSError:
+                write_header = True
+
+        with csv_path.open(mode, newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=FIELDNAMES)
+            if write_header:
+                writer.writeheader()
+            for r in rows:
+                writer.writerow(
+                    {
+                        "step": int(r["step"]),
+                        "t_s": f"{r['t_s']:.6f}",
+                        "accel_v": f"{r['accel_v']:.6f}",
+                        "v_electron_m_s": f"{r['v_electron_m_s']:.6e}",
+                        "coil_current_a": f"{r['coil_current_a']:.6f}",
+                        "b_field_t": f"{r['b_field_t']:.6e}",
+                        "theta_deg": f"{r['theta_deg']:.6f}",
+                        "tx_power_mw": f"{r['tx_power_mw']:.6f}",
+                    }
+                )
+        action = "anexado a" if append else "guardado en"
+        print(f"CSV {action}: {csv_path}")
+
+    return rows
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Simulación de accionador y transmisor de haz de electrones."
+    )
+    parser.add_argument(
+        "--steps",
+        type=int,
+        default=10,
+        help="Número de pasos de simulación (por defecto: 10).",
+    )
+    parser.add_argument(
+        "--accel-v",
+        type=float,
+        default=1200.0,
+        help="Voltaje de aceleración en voltios (por defecto: 1200.0).",
+    )
+    parser.add_argument(
+        "--dt",
+        type=float,
+        default=0.25,
+        help="Intervalo entre pasos en segundos (por defecto: 0.25).",
+    )
+    parser.add_argument(
+        "--csv",
+        nargs="?",
+        const="__DEFAULT__",
+        default=None,
+        help="Guarda el registro en CSV (opcionalmente indica la ruta).",
+    )
+    parser.add_argument(
+        "--append",
+        action="store_true",
+        help="Anexa al CSV en lugar de sobrescribirlo (requiere --csv).",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if args.append and args.csv is None:
+        raise SystemExit("--append requiere --csv")
+
+    csv_path: Path | None = None
+    if args.csv == "__DEFAULT__":
+        csv_path = default_csv_path()
+    elif args.csv is not None:
+        csv_path = Path(args.csv).expanduser()
+
+    run_sim(
+        steps=args.steps,
+        accel_v=args.accel_v,
+        dt=args.dt,
+        csv_path=csv_path,
+        append=args.append,
+    )
+
+
+if __name__ == "__main__":
+    main()
+EOF
+chmod +x "${HOME}/electron_tx_sim.py"
+python3 "${HOME}/electron_tx_sim.py" --steps 10 --accel-v 1500 --csv --append
